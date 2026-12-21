@@ -1,185 +1,265 @@
-# CC3200-LAUNCHXL Serial Bridge: Design
+# CC3200-LAUNCHXL UART Bridge: Design
 
-Status: design only. No code exists yet. CCS is still being installed, so nothing here has been built or tested on hardware.
+This document describes the firmware as implemented. For usage, see [README.md](../README.md).
 
-> **Verify first:** The pin and jumper details below are from memory of the CC3200 datasheet (SWAS032) and the LaunchPad user guide/schematic (SWRU372). Before wiring anything, check every one of them against the schematic for your board revision. Use TI PinMux Tool to generate `pinmux.c`.
+## 1. Overview
 
-## 0. Goals
+The firmware relays bytes both ways between the LaunchPad's USB COM port and a target UART:
 
-| Phase | Function |
-|---|---|
-| 1 | USB (FTDI, UARTA0) <-> UARTA1 (header pins) byte relay, configurable baud/format |
-| 2 (design only) | Wi-Fi TCP socket <-> UARTA1, reusing the same relay core |
+- **Host side:** UARTA0 connects to the on-board FTDI. It is fixed at 115200 8N1.
+- **Target side:** UARTA1 is on the BoosterPack header. Its baud rate and frame format are configurable at run time.
 
-Stack: CC3200 SDK 1.x (driverlib + simplelink), no-RTOS, TI Code Composer Studio.
+A Hayes-style `+++` escape on the host stream switches the bridge into a line-based command mode. Command mode can reconfigure UARTA1 and save the settings to serial flash.
+
+Platform:
+- CC3200 SDK 1.5.0: driverlib, plus SimpleLink NONOS (used only for the file system)
+- No RTOS: a single main loop plus UART and SysTick interrupts
 
 ```mermaid
 flowchart LR
-    PC[PC COM port] -- USB --> FTDI[FTDI on LaunchPad]
-    FTDI -- UARTA0 PIN_55 PIN_57 --> CC[CC3200 relay core]
-    CC -- UARTA1 PIN_07 PIN_08 --> TGT[Target device 3.3V]
-    WIFI[Phase 2 TCP client] -. SimpleLink socket .-> CC
+    PC[PC terminal] -- USB --> FTDI[FTDI on LaunchPad]
+    FTDI -- PIN_55 TX / PIN_57 RX --> U0[UARTA0 115200 8N1]
+    U0 --> ESC[escape detector]
+    ESC -- data --> BR[bridge stages]
+    ESC -- +++ with guard --> CMD[command parser]
+    CMD -- B F R --> U1
+    CMD -- W R S --> FS[SFLASH /cfg/bridge.cfg]
+    CMD -- replies --> U0
+    BR --> U1[UARTA1 configurable]
+    U1 -- PIN_07 TX / PIN_08 RX --> TGT[Target 3.3 V]
+    U1 --> BR
+    BR --> U0
 ```
 
-## 1. Hardware
+## 2. Hardware
 
-### 1.1 UARTA0 (PC side)
-Fixed by the board: **PIN_55 = UART0_TX**, **PIN_57 = UART0_RX**, mode 3. These go to the FTDI chip and show up as the LaunchPad's "CC3200 UART" COM port. The same port is used for flashing, so the bridge only owns it after boot.
+### 2.1 Pin-out (as configured in `pinmux.c`)
 
-### 1.2 UARTA1 (target side): candidate pins
-
-| Option | TX | RX | Mux mode | Conflicts on LaunchPad |
+| CC3200 pin | Mode | Function | Header label | Notes |
 |---|---|---|---|---|
-| A | PIN_01 (GPIO10) | PIN_02 (GPIO11) | 7 | **Shared with the I2C bus** (onboard TMP006/BMA222 sensors and their pull-ups) **and with LEDs D6 (yellow) and D5 (green)**. The sensor and LED loading can corrupt the UART lines. |
-| **B (chosen)** | **PIN_07 (GPIO16)** | **PIN_08 (GPIO17)** | 5 (to be confirmed against the datasheet) | These reach the BoosterPack header as SPI_DOUT (PIN_07) and SPI_CS (PIN_08). No onboard LEDs or sensors use them. |
+| PIN_55 | 3 | UARTA0 TX | (FTDI, on board) | Host COM port; also used for flashing |
+| PIN_57 | 3 | UARTA0 RX | (FTDI, on board) | Host COM port |
+| PIN_07 | 5 | UARTA1 TX | SPI_DOUT | Verified by board readback (`m07=5`) and a loopback test |
+| PIN_08 | 5 | UARTA1 RX | SPI_CS | Verified by board readback (`m08=5`). Internal pull-up (`PIN_TYPE_STD_PU`, 2 mA) |
+| PIN_64 | 0 | GPIO9 (GPIOA1 bit 1) | LED D7 (red) | Heartbeat: toggles every 500 ms, so it blinks at 1 Hz |
 
-**Decision: Option B (PIN_07 TX, PIN_08 RX, mode 5).**
+**The RX pull-up is required.** With the PIN_08 line floating (no target connected), the bridge received a stream of garbage bytes and break/framing errors.
 
-Caveats for Option B (check against the schematic):
-- The mux mode 5 assignment is from memory and has not been confirmed against the datasheet. Verify the UART1_TX/UART1_RX mode for PIN_07/PIN_08 before relying on it.
-- Some board revisions route these pins through series parts or solder jumpers. Find the header position for PIN_07 and PIN_08 and confirm continuity with a meter.
-- If Option B does not work on your board, fall back to Option A. With Option A, remove the LED jumpers and do not use the I2C sensors. Only `pinmux.c` changes.
+**Baud accuracy:** UARTA1 is clocked at 80 MHz, and the fractional divider gives a register readback of **115190** for a 115200 request (about −0.01 %).
 
-### 1.3 Wiring
+**Rejected pin options:**
+
+| Pins | Reason |
+|---|---|
+| PIN_58/59 (ADC_CH1/CH2, header P3) | Tried first. Not usable as UART on this board: a GPIO toggle test showed no signal at the header. |
+| PIN_01/02 | Shared with the I2C sensors and LEDs |
+| PIN_16/17 | Used by JTAG |
+
+### 2.2 Wiring
 
 | LaunchPad | Target |
 |---|---|
-| PIN_07 (UART1_TX, header SPI_DOUT) | Target RX |
-| PIN_08 (UART1_RX, header SPI_CS) | Target TX |
+| PIN_07 (UART1 TX, SPI_DOUT) | Target RX |
+| PIN_08 (UART1 RX, SPI_CS) | Target TX |
 | GND | GND (required) |
 
-- **The CC3200 uses 3.3V logic and its pins are NOT 5V tolerant.** For a 5V target, put a level shifter or a divider on the target TX -> PIN_08 line.
-- Do not power the target from the LaunchPad unless its current draw is known to be small.
-- No hardware flow control in Phase 1 (RTS/CTS not routed).
+- 3.3 V logic only. The pins are not 5 V tolerant.
+- No hardware flow control.
 
-### 1.4 SOP jumpers and flashing
-- **Flashing:** fit the **SOP2 jumper (J15)**, press reset, then flash with CCS UniFlash (serial-flash `/sys/mcuimg.bin`) over the FTDI COM port.
-- **Running from flash:** remove SOP2 and press reset.
-- **Debugging with CCS/JTAG:** SOP2 removed; use the default 4-wire JTAG jumpers.
-- While UniFlash has the COM port open, the bridge terminal must be closed, and the reverse.
+### 2.3 Flashing jumper
 
-## 2. Firmware architecture
+- **To flash:** fit **SOP2**, reset the board, then flash over the FTDI COM port.
+- **To run:** remove SOP2 and reset.
 
-### 2.1 Data path
-```mermaid
-flowchart LR
-    U0RX[UART0 RX ISR] --> RB0[ring rx0]
-    U1RX[UART1 RX ISR] --> RB1[ring rx1]
-    RB0 --> PUMP[main loop pump]
-    RB1 --> PUMP
-    PUMP --> ESC[escape parser on PC stream]
-    ESC --> T1[transport target write]
-    PUMP --> T0[transport host write]
-```
+The flasher and the terminal cannot have the COM port open at the same time.
 
-- **RX:** each UART has its RX FIFO enabled with a low trigger level (e.g. 1/8) plus the receive-timeout interrupt. The ISR drains the hardware FIFO into that UART's ring buffer, increments a counter, and returns. The ISR never transmits.
-- **Ring buffer:** single-producer (ISR) / single-consumer (main loop), power-of-two size (default 1024 bytes per direction), `volatile` head/tail indexes, and no locks. The structure is valid because only one side writes each index.
-- **Main-loop pump:** a non-blocking loop that runs forever:
-  1. Pop bytes from `rx0`, feed them through the escape parser, and write the surviving bytes to the target transport.
-  2. Pop bytes from `rx1` and write them to the host transport.
-  3. Service config/LED/stats tasks.
-- **TX:** the pump writes only while `UARTSpaceAvail()` (TX FIFO not full) is true. It never calls the blocking `UARTCharPut`. If the TX FIFO is full, the remaining bytes stay in the source ring, which applies natural backpressure.
+## 3. Firmware architecture
 
-### 2.2 Overflow policy
-- **Ring full in the ISR:** drop the **newest** byte, increment `overflow_count[dir]`, and keep draining the FIFO so the hardware overrun flag does not stay set.
-- **Hardware overrun error (OE):** read and clear it in the ISR, then increment `hw_overrun[dir]`.
-- **Error flags (framing, parity, break):** count them. Data still passes through.
-- **Visibility:** the escape command `S` prints the counters. An optional LED blinks on overflow.
-- **Throughput:** the bridge has no flow control, so if the two sides run at mismatched bauds, the slower direction eventually overflows. This is documented behaviour, not a bug.
+### 3.1 Modules
 
-## 3. Configuration
+| File | Responsibility |
+|---|---|
+| `main.c` | Sets up the vector table, interrupts and MCU init (`PRCMCC3200MCUInit`). Order: pinmux, `board_init`, `config_load`. Then it opens both transports, sends the banner `uart bridge <date>`, and runs the main loop, which calls `bridge_poll(board_millis())` and the LED heartbeat. Also contains the diagnostic builds (§6.4). |
+| `pinmux.c` | Enables the peripheral clocks and sets pin modes for UARTA0, UARTA1 and the LED GPIO. Applies the PIN_08 pull-up. |
+| `board.c` | SysTick at 1 ms (`80000000/1000`), the `board_millis()` counter, and LED set/toggle. |
+| `transport.h` | Non-blocking interface: `read`, `write` (returns the number of bytes accepted), `available`, `configure(uart_cfg_t)`, and `ctx`. |
+| `transport_uart.c` | UART implementation of the transport, the RX ISR, and per-port RX rings. Ports are `TRANSPORT_UARTA0` and `TRANSPORT_UARTA1`. |
+| `ringbuf.c` | Single-producer/single-consumer byte ring. Size is a power of two, using a mask and free-running head/tail. |
+| `bridge.c` | Relay core: escape hook, command-mode switch, and the staging buffers. |
+| `escape.c` | `+++` guard-time state machine. |
+| `command.c` | Command-line editor and executor. |
+| `config.h` | `uart_cfg_t`, baud limits, and host/target defaults. |
+| `config_codec.c` | Serialized config record and CRC-32. Pure C, tested on the host. |
+| `config_store.c` | SimpleLink file storage: load, save, erase, exists. |
+| `simplelink_handlers.c` | Empty SimpleLink event handlers, needed only so the driver links. Wi-Fi is not used. |
+| `stats.c` | Per-port counters `g_port_stats[2]`: index 0 is the host, index 1 is the target. |
 
-### 3.1 Options considered
-| Option | Pros | Cons |
+### 3.2 Receive path
+
+- Each UART has its FIFO enabled with RX/TX trigger levels of 1/8. It uses the `RX`, `RT` (receive timeout) and `OE` interrupts.
+- The ISR drains the hardware FIFO into that port's ring:
+  - **1024 bytes per UART** (`UART_RX_BUF_SIZE`).
+  - If the ring is full, the byte is dropped and `rx_overflow` is incremented (shown as `drop=` in `S`).
+  - Otherwise `rx_bytes` is incremented.
+- The ISR then reads and clears the error flags, incrementing `rx_overrun`, `rx_framing`, `rx_parity` and `rx_break` as appropriate. Data bytes are passed through regardless of these errors.
+- The ISR never transmits. There is no TX ring.
+
+### 3.3 Non-blocking bridge (`bridge_poll`)
+
+Each direction has a 64-byte staging buffer (`STAGE_SIZE`) with `head`/`len`.
+
+**Host → target:**
+1. `escape_poll` runs first. It releases held `+` bytes after silence and can detect a completed guard.
+2. Host bytes are then read one at a time and passed through `escape_feed`. This continues while the stage can reserve `ESCAPE_MAX_OUT` (4) bytes. If needed, the stage compacts with `memmove`.
+3. The stage is flushed to the target with a non-blocking `write` (`UARTCharPutNonBlocking`).
+
+**Target → host:** when the stage is empty, up to 64 bytes are read from the target ring and then flushed to the host.
+
+**Backpressure:** if a TX FIFO is full, the unwritten bytes stay in the stage. The stage then stops reading from the source ring, so the source ring fills. Once the ring is full, the ISR drops new bytes and counts them. There is no flow control, so a sustained rate mismatch shows up as `drop=` counts rather than a hang.
+
+**Command mode:** host bytes go only to `command_feed`. No data is forwarded in either direction, and the target ring is not serviced, so target bytes may overflow and are counted as drops.
+
+### 3.4 Timing
+
+`board_millis()` is a 32-bit millisecond counter incremented by SysTick. All intervals use unsigned subtraction (`now - last`), so wraparound is safe. The escape guard and the LED heartbeat both use it.
+
+## 4. Escape detection and command mode
+
+### 4.1 Guard-time algorithm (`escape.c`)
+
+Constants:
+- `GUARD_MS = 1000`
+- `ESC_CHAR = '+'`
+- `ESC_COUNT = 3`
+
+"Silent" means at least 1000 ms since the last host byte. It is also true when no byte has been seen yet (after `escape_init`).
+
+| State | Input | Action |
 |---|---|---|
-| Compile-time only | Trivial | Rebuild and reflash for every change |
-| Physical buttons/jumpers | No PC tool needed | Few combinations, no feedback |
-| **Compile-time default + runtime escape command, optional save to SFLASH** | Change settings from the same terminal, no reflash, survives reset | Needs an escape parser |
-| Separate config UART/CLI mode | Clean separation | Requires a second COM port that the board does not have |
+| IDLE | `+` while silent | Hold it; go to PLUS with count 1 |
+| IDLE | any other byte, or `+` not silent | Forward |
+| PLUS | `+` within 1 s | count++; at 3, go to GUARD |
+| PLUS | `+` after ≥1 s | Release held `+`s as data, then start again with count 1 |
+| PLUS | other byte | Release held `+`s, forward the byte, go to IDLE |
+| GUARD | byte within 1 s | Release `+++`, forward the byte, go to IDLE |
+| GUARD | byte after ≥1 s | Raise `ESC_COMMAND`; the byte goes to the command parser |
+| any | `escape_poll` after ≥1 s silence | PLUS: release the held `+`s. GUARD: raise `ESC_COMMAND`. |
 
-### 3.2 Chosen approach
-1. **Compile-time defaults** in `config.h`: target UART 115200 8N1. The host UART is fixed at 115200 because the FTDI virtual port ignores the PC's baud setting and the CC3200 side is what matters.
-2. **Runtime escape sequence on the PC port** (Hayes style, guard time):
-   - Detected when there is ≥1 s of idle, then `+++`, then ≥1 s of idle. After that the bridge enters **command mode**. Any other timing passes `+++` through, so binary traffic is safe.
-   - Commands are line-based ASCII:
-     - `B <baud>`
-     - `F 8N1|7E1|...`
-     - `S` (stats)
-     - `W` (save)
-     - `R` (restore defaults)
-     - `X` (exit to bridge)
-   - In command mode, `rx1` keeps buffering, and data from it is discarded once the ring is full.
-3. **Optional persistence:** `W` writes a small versioned, CRC-checked struct to the SimpleLink serial flash file `/cfg/bridge.cfg` (`sl_FsOpen/Write/Close`). At boot, the firmware loads the file if it is valid and otherwise uses the defaults. This requires `sl_Start()`, which Phase 2 needs anyway.
+The leading guard is measured from the previous byte. The `+` characters must each arrive less than 1 s apart. On exit (`X`), `escape_reset` sets the last-byte time to now, so a new leading guard is required. At most 4 bytes are output per call (`ESCAPE_MAX_OUT`). A `+++` without the guard periods passes through unchanged.
 
-**Why this approach:** it needs no extra hardware and no reflash, and it uses the only PC interface the board has. The guard-time rule keeps arbitrary binary data transparent. Persistence is optional and isolated, so Phase 1 can ship without it.
+### 4.2 Command set (`command.c`)
 
-## 4. Project layout
+Line handling:
+- Entering command mode prints `\r\nOK\r\n> `.
+- A line ends on CR, LF or CRLF; the LF of a CRLF pair is skipped.
+- Characters are echoed. Backspace (0x08) and DEL (0x7F) erase.
+- Other bytes outside 0x20–0x7E are ignored.
+- The line buffer is `CMD_LINE_MAX = 32`, so lines hold up to 31 characters. A longer line gives `ERR line too long`.
+- Commands are a single case-insensitive letter. Anything other than a space or end of line after the letter is rejected as an unknown command.
 
-```
-cc3200-serial-bridge/          (CCS project root)
-  .project, .cproject, .ccsproject
-  cc3200v1p32.cmd              linker script (copied from an SDK example)
-  startup_ccs.c                vector table (SDK)
-  main.c                       board init, transport wiring, pump loop
-  pinmux.c / pinmux.h          generated by TI PinMux Tool (UART0 55/57, UART1 07/08)
-  ringbuf.c / ringbuf.h        SPSC byte ring
-  transport.h                  transport interface (below)
-  transport_uart.c / .h        UART transport over driverlib + ISR + ring
-  bridge.c / bridge.h          relay core: pump(host, target) + escape hook
-  escape.c / escape.h          +++ guard-time detector and command parser
-  config.c / config.h          defaults, apply, load/save SFLASH
-  stats.c / stats.h            counters
-  board.c / board.h            clock, systick ms timer, LEDs
-  (Phase 2) transport_tcp.c / wifi.c
-docs/DESIGN.md
-README.md
-```
+| Cmd | Syntax | Effect / reply |
+|---|---|---|
+| `B` | `B <300..3000000>` (decimal) | Sets the target baud and applies it immediately. Replies `OK`, or `ERR usage: B <300..3000000>` |
+| `F` | `F <5-8><N\|E\|O><1\|2>` (parity is case-insensitive) | Sets the target data bits, parity and stop bits. Replies `OK`, or `ERR usage: ...` |
+| `S` | `S` | Prints `cfg <baud> <d><P><s>`, then `host`/`target` lines with `rx tx drop overrun framing parity break`, then `saved yes\|no` |
+| `C` | `C` | Clears both ports' counters, then replies `OK` |
+| `W` | `W` | `config_save`. Replies `OK` or `ERR save <code>` |
+| `R` | `R` | Applies the defaults (115200 8N1) to the target, then erases the file. Replies `OK` or `ERR erase <code>` |
+| `X` | `X` | Prints `exit` and returns to bridging |
+| `?` | `?` | Prints help |
 
-### 4.1 Transport abstraction
-```c
-typedef struct transport {
-    const char *name;
-    int  (*open)(struct transport *t, const bridge_cfg_t *cfg);
-    void (*close)(struct transport *t);
-    int  (*apply_cfg)(struct transport *t, const bridge_cfg_t *cfg); /* baud/format; no-op for TCP */
-    size_t (*read)(struct transport *t, uint8_t *buf, size_t max);  /* non-blocking */
-    size_t (*write)(struct transport *t, const uint8_t *buf, size_t len); /* non-blocking, returns accepted */
-    int  (*poll)(struct transport *t);   /* housekeeping, e.g. accept() for TCP */
-    void *ctx;
-} transport_t;
-```
-`bridge_pump(host, target)` only calls `read` and `write`. If the target transport did not accept every byte, the pump keeps the rest pending and tries again on the next pass.
+If the target driver rejects a config, the reply is `ERR target rejected config` and the live config is left unchanged. Changes made with `B`/`F` are not persistent until `W`.
 
-- **Phase 1:** host = `uart0`, target = `uart1`.
-- **Phase 2:** host = `tcp`, target = `uart1`, or the UART host and TCP host are selectable or mirrored.
+## 5. Config persistence
 
-## 5. Phase 2 outline (Wi-Fi TCP bridge, not implemented)
+### 5.1 Record (`config_codec.c`)
 
-- **SimpleLink init:**
-  - `sl_Start()`, then choose a role:
-    - **Station:** connect to the AP from the stored profile (`sl_WlanProfileAdd`) and get an address by DHCP.
-    - **AP:** SSID `CC3200-BRIDGE-xxxx` with WPA2, using the device's DHCP server at 192.168.1.1.
-  - Store the role and credentials in the config file. They are set with new escape commands, `M STA|AP` and `N <ssid> <key>`.
-- **No-RTOS:** call `_SlNonOsMainLoopTask()` from the pump loop on every pass.
-- **TCP server:** port **2323** (configurable). The socket is non-blocking (`SL_SO_NONBLOCKING`); `accept` and `recv` are polled from `transport_tcp.poll/read`.
-- **Single-client policy:**
-  - Only one connection is active at a time.
-  - A new connection while one is active is **rejected**: the new socket is accepted, then closed immediately. This is preferred to preempting the existing session.
-  - On disconnect, the bridge returns to listening.
-  - Optional idle timeout.
-- **Telnet:** raw TCP only; no telnet IAC negotiation. Remote escape `+++` uses the same parser.
-- **Coexistence:** UART0 stays available as a debug/config console while TCP is the host.
+The record is 16 bytes, little-endian (`CONFIG_CODEC_SIZE`):
 
-## 6. Phase 1 implementation tasks (ordered, each verifiable once CCS is installed)
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `0x31475342` ("BSG1") |
+| 4 | 1 | version (`1`) |
+| 5 | 1 | data_bits |
+| 6 | 1 | parity (0 N, 1 E, 2 O) |
+| 7 | 1 | stop_bits |
+| 8 | 4 | baud |
+| 12 | 4 | CRC-32 (reflected, poly `0xEDB88320`, init/xorout `0xFFFFFFFF`) over bytes 0–11 |
 
-1. **Skeleton project:** import an SDK `uart_demo` (or `blinky`) into CCS and rename it `cc3200-serial-bridge`. *Verify:* it builds, flashes with SOP2 fitted, and runs after reset with SOP2 removed.
-2. **Pinmux:** generate `pinmux.c` for UART0 (55/57) and UART1 (07/08, mode 5). *Verify:* toggle PIN_07 as GPIO first and probe the header with a meter or scope to confirm its position.
-3. **Board timer:** add a SysTick 1 ms tick in `board.c`, plus an LED heartbeat. *Verify:* the LED blinks at 1 Hz.
-4. **ringbuf module** with host-independent unit tests (push, pop, full, empty, wrap). *Verify:* the tests pass (or run them on target and print over UART0).
-5. **transport_uart, polled TX:** `open`/`apply_cfg`/`write` for both UARTs. *Verify:* a banner on the PC terminal; the target side, with a loopback jumper from PIN_07 to PIN_08, reads its own data back.
-6. **RX interrupts:** FIFO, RX and timeout ISR into the ring, plus error counters. *Verify:* paste a large block into the terminal and confirm it echoes back intact through the loopback.
-7. **bridge_pump:** relay in both directions through the transport interface. *Verify:* PC terminal <-> USB-serial adapter on PIN_07/08 at 115200; send a file both ways and compare checksums.
-8. **Overflow handling:** drop-newest policy plus counters. *Verify:* set mismatched bauds (e.g. host 921600, target 9600) and confirm the counters increase and the board does not hang.
-9. **escape parser:** `+++` guard-time detection, `B`/`F`/`S`/`X` commands, live `apply_cfg`. *Verify:* change to 9600 7E1 at runtime and confirm the adapter at the new settings receives correctly; binary data containing `+++` without the guard times passes through.
-10. **Config persistence:** `sl_Start`, plus `W`/`R` and load at boot with CRC/version. *Verify:* save, power-cycle, confirm the settings survive; corrupt the file and confirm the defaults are used.
-11. **Docs:** update README with wiring, flashing and command reference. *Verify:* follow the README from a clean setup.
+Decoding checks, in this order:
+1. Length
+2. Magic
+3. Version
+4. CRC
+5. Field ranges: baud 300–3000000, data bits 5–8, parity ≤ 2, stop bits 1–2
+
+### 5.2 Storage (`config_store.c`)
+
+The file is `/cfg/bridge.cfg` in SimpleLink serial flash. Each operation (`config_load`, `config_save`, `config_erase`, `config_exists`) calls `sl_Start(NULL,NULL,NULL)`, accesses the file, then calls `sl_Stop(0)`. Wi-Fi is never started.
+
+**Save:**
+1. Validate the config.
+2. Encode it.
+3. `sl_FsDel`.
+4. `sl_FsOpen` with `FS_MODE_OPEN_CREATE(16, NO_SIGNATURE_TEST | COMMIT)`.
+5. `sl_FsWrite`.
+6. `sl_FsClose`.
+
+Errors are reported as `-1` invalid, `-2` start, `-3` open, `-4` write, `-5` close.
+
+**Boot:** `config_load` runs before either UART is opened. If the file is missing, the read is short, or the record fails to decode, the compiled default `CONFIG_TARGET_UART` (115200 8N1) is used.
+
+**Known limits:**
+- Save is delete-then-write. A power loss between the two steps loses the saved config, and the defaults are used at the next boot.
+- `W`, `R` and `S` (which checks whether the file exists) block the main loop while SimpleLink starts and stops. UART interrupts stay enabled, but the rings are not drained during that time, so a burst of RX data can overflow and be counted as `drop=`.
+
+## 6. Build, test, flash
+
+### 6.1 Firmware build (`Makefile`)
+
+| Item | Value |
+|---|---|
+| Toolchain | `arm-none-eabi-gcc`, `-mthumb -mcpu=cortex-m4 -std=c99 -g -O0`, gc-sections |
+| SDK | `CC3200_SDK_ROOT` (default `C:/ti/CC3200SDK_1.5.0/cc3200-sdk`) |
+| Libraries | SDK prebuilt `driverlib/gcc/exe/libdriver.a` and `simplelink/gcc/exe/libsimplelink_nonos.a` |
+| Startup / linker | SDK `example/common/startup_gcc.c` and `example/blinky/gcc/blinky.ld`, entry `ResetISR` |
+| Output | `build/firmware.axf`, converted to `build/firmware.bin` |
+
+**Flag stamp:** `build/cflags.stamp` records the effective `CFLAGS`, including `EXTRA_CFLAGS`. The stamp is rewritten only when the flags change, and every object depends on it. Changing flags (for example switching a diagnostic build on or off) therefore rebuilds everything.
+
+### 6.2 Host tests
+
+`make test` builds and runs the following unit tests:
+
+| Test | Code under test |
+|---|---|
+| `test_ringbuf` | `ringbuf` |
+| `test_escape` | `escape` |
+| `test_config_codec` | `config_codec` |
+| `test_command` | `command` + `stats` |
+| `test_bridge` | `bridge` + `escape` + `command` + `stats` |
+
+The tests use host `gcc`, `cc` or `clang` (`-Wall -Wextra -Werror`) if one is on PATH. Otherwise, `test\run_tests.bat` finds MSVC via `vswhere`, then builds with `cl /W4 /WX` into `build\host\`. Hardware-dependent files (`transport_uart`, `config_store`, `board`, `pinmux`) are not covered by host tests.
+
+### 6.3 Flash and monitor
+
+- `make flash PORT=COMx` runs `cc3200tool -p COMx --reset prompt write_file build/firmware.bin /sys/mcuimg.bin`. Fit SOP2 first, and reset the board when prompted.
+- `make monitor PORT=COMx` runs pyserial miniterm at 115200.
+- `PORT` defaults to `COM3`.
+
+### 6.4 Diagnostic builds
+
+- **`make EXTRA_CFLAGS=-DBRIDGE_DIAG`:** does not bridge. Every second it sends `U\r\n` on UARTA1, then prints in hex:
+  - UARTA1 counters (`tx rx fe oe br pe ov last`)
+  - Pin mode/strength/type and pad registers for PIN_07/08 (`m07 m08 s07 t07 s08 t08 pad07 pad08`)
+  - UART settings (`clk baud cfg ctl fr`)
+
+  The `m07/m08=5` readback and the 115190 baud readback came from this build.
+- **`make EXTRA_CFLAGS=-DPIN_DIAG`:** UART1 is not used. It drives one of PIN_07/PIN_08 as a GPIO output, toggling every 500 ms, and reads the other as a pulled-down input. The direction swaps every 8 toggles, and each toggle prints `out=<n> in=<n>`. Use it with a PIN_07–PIN_08 jumper to check board routing. In this build, `config_load` is skipped.
+
+## 7. Future extension: Wi-Fi TCP host (not implemented)
+
+A TCP transport could replace UARTA0 as the host side behind `transport.h`. It would implement non-blocking `read`/`write`/`available` over a SimpleLink socket, with `configure` as a no-op, and `bridge_init(tcp, uart1, ...)` would stay unchanged. This would also need:
+- `sl_Start` to be kept running instead of the per-operation start/stop in `config_store.c`
+- `_SlNonOsMainLoopTask()` to be serviced from the main loop
+- real SimpleLink event handlers
