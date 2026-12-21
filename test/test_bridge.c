@@ -70,6 +70,9 @@ static int failures = 0;
 
 int main(void)
 {
+    static const uart_cfg_t tcfg = CONFIG_TARGET_UART;
+    uart_cfg_t cfg;
+
     /* host -> target */
     {
         fake_t hf, tf;
@@ -78,13 +81,14 @@ int main(void)
         memset(&tf, 0, sizeof(tf));
         make_fake(&ht, &hf);
         make_fake(&tt, &tf);
-        bridge_init(&ht, &tt);
+        cfg = tcfg;
+        bridge_init(&ht, &tt, &cfg);
 
         const char msg[] = "hello";
         memcpy(hf.rx, msg, sizeof(msg) - 1);
         hf.rx_len = sizeof(msg) - 1;
 
-        bridge_poll();
+        bridge_poll(0);
 
         CHECK(tf.tx_len == sizeof(msg) - 1);
         CHECK(memcmp(tf.tx, msg, sizeof(msg) - 1) == 0);
@@ -98,13 +102,14 @@ int main(void)
         memset(&tf, 0, sizeof(tf));
         make_fake(&ht, &hf);
         make_fake(&tt, &tf);
-        bridge_init(&ht, &tt);
+        cfg = tcfg;
+        bridge_init(&ht, &tt, &cfg);
 
         const char msg[] = "world";
         memcpy(tf.rx, msg, sizeof(msg) - 1);
         tf.rx_len = sizeof(msg) - 1;
 
-        bridge_poll();
+        bridge_poll(0);
 
         CHECK(hf.tx_len == sizeof(msg) - 1);
         CHECK(memcmp(hf.tx, msg, sizeof(msg) - 1) == 0);
@@ -119,7 +124,8 @@ int main(void)
         make_fake(&ht, &hf);
         make_fake(&tt, &tf);
         tf.accept_limit = 1;
-        bridge_init(&ht, &tt);
+        cfg = tcfg;
+        bridge_init(&ht, &tt, &cfg);
 
         const size_t N = 100;
         for (size_t i = 0; i < N; i++)
@@ -127,7 +133,7 @@ int main(void)
         hf.rx_len = N;
 
         for (size_t i = 0; i < N; i++)
-            bridge_poll();
+            bridge_poll(0);
 
         CHECK(tf.tx_len == N);
         for (size_t i = 0; i < N; i++)
@@ -143,7 +149,8 @@ int main(void)
         make_fake(&ht, &hf);
         make_fake(&tt, &tf);
         tf.accept_limit = 10;
-        bridge_init(&ht, &tt);
+        cfg = tcfg;
+        bridge_init(&ht, &tt, &cfg);
 
         const size_t N = 200;
         for (size_t i = 0; i < N; i++)
@@ -152,7 +159,7 @@ int main(void)
 
         size_t polls = 0;
         while (tf.tx_len < N && polls < 1000) {
-            bridge_poll();
+            bridge_poll(0);
             polls++;
         }
 

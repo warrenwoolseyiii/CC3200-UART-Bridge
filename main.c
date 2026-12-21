@@ -15,6 +15,8 @@
 #include "pinmux.h"
 #include "board.h"
 #include "config.h"
+#include "config_store.h"
+#include "command.h"
 #include "transport.h"
 #include "transport_uart.h"
 #include "bridge.h"
@@ -180,16 +182,27 @@ static void PinDiagRun(transport_t *host)
 #endif /* PIN_DIAG */
 #endif /* BRIDGE_DIAG || PIN_DIAG */
 
+static const config_store_t g_config_store = {
+    config_save,
+    config_erase,
+    config_exists
+};
+
 int main(void)
 {
     static const uart_cfg_t host_cfg = CONFIG_HOST_UART;
 #ifndef PIN_DIAG
-    static const uart_cfg_t target_cfg = CONFIG_TARGET_UART;
+    static uart_cfg_t target_cfg = CONFIG_TARGET_UART;
 #endif
 
     BoardInit();
     PinMuxConfig();
     board_init();
+
+#ifndef PIN_DIAG
+    /* Runs before any UART RX interrupt is enabled. Falls back to defaults on failure. */
+    (void)config_load(&target_cfg);
+#endif
 
     transport_t *host = transport_uart_open(TRANSPORT_UARTA0, &host_cfg);
 
@@ -200,7 +213,8 @@ int main(void)
     PinDiagRun(host);
 #else
     transport_t *target = transport_uart_open(TRANSPORT_UARTA1, &target_cfg);
-    bridge_init(host, target);
+    bridge_init(host, target, &target_cfg);
+    bridge_set_store(&g_config_store);
 #endif
 
     uint32_t last = 0;
@@ -216,7 +230,7 @@ int main(void)
             DiagReport(host, target);
         }
 #else
-        bridge_poll();
+        bridge_poll(board_millis());
 #endif
 
         if (board_millis() - last >= 500)

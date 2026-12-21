@@ -25,10 +25,28 @@ if not exist build\host mkdir build\host
 cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_ringbuf.exe ringbuf.c test\test_ringbuf.c
 if errorlevel 1 goto :compilefail
 
-cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_bridge.exe bridge.c test\test_bridge.c
+cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_escape.exe escape.c test\test_escape.c
+if errorlevel 1 goto :compilefail
+
+cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_config_codec.exe config_codec.c test\test_config_codec.c
+if errorlevel 1 goto :compilefail
+
+cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_command.exe command.c stats.c test\test_command.c
+if errorlevel 1 goto :compilefail
+
+cl /nologo /W4 /WX /I. /Fo:build\host\ /Fe:build\host\test_bridge.exe bridge.c escape.c command.c stats.c test\test_bridge.c
 if errorlevel 1 goto :compilefail
 
 build\host\test_ringbuf.exe
+if errorlevel 1 goto :runfail
+
+build\host\test_escape.exe
+if errorlevel 1 goto :runfail
+
+build\host\test_config_codec.exe
+if errorlevel 1 goto :runfail
+
+build\host\test_command.exe
 if errorlevel 1 goto :runfail
 
 build\host\test_bridge.exe
