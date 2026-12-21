@@ -1,0 +1,30 @@
+# Build output
+build/
+build/cflags.stamp
+*.o
+*.d
+*.axf
+*.elf
+*.bin
+*.map
+*.lst
+
+# MSVC host artefacts
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# Python
+.venv/
+__pycache__/
+
+# CCS / IDE leftovers
+.metadata/
+Debug/
+Release/
+.settings/
+
+# OS junk
+Thumbs.db
+.DS_Store
