@@ -2,6 +2,7 @@
 #include "bridge.h"
 #include "command.h"
 #include "escape.h"
+#include "stats.h"
 
 #define STAGE_SIZE 64
 
@@ -37,13 +38,14 @@ void bridge_set_store(const config_store_t *store_ops)
     command_set_store(&s_cmd, store_ops);
 }
 
-static void stage_flush(transport_t *dst, stage_t *st)
+static void stage_flush(transport_t *dst, stage_t *st, uint32_t *fwd)
 {
     if (st->len == 0)
         return;
     size_t n = dst->write(dst->ctx, st->buf + st->head, st->len);
     st->head += n;
     st->len -= n;
+    *fwd += (uint32_t)n;
     if (st->len == 0)
         st->head = 0;
 }
@@ -78,7 +80,7 @@ static void enter_cmd(void)
     command_enter(&s_cmd);
 }
 
-void bridge_poll(uint32_t now_ms)
+static void poll_inner(uint32_t now_ms)
 {
     uint8_t c;
     uint8_t out[ESCAPE_MAX_OUT];
@@ -116,11 +118,18 @@ void bridge_poll(uint32_t now_ms)
     if (s_in_cmd)
         return;
 
-    stage_flush(s_target, &s_h2t);
+    stage_flush(s_target, &s_h2t, &g_bridge_stats.h2t_fwd);
 
     if (s_t2h.len == 0) {
         s_t2h.head = 0;
         s_t2h.len = s_target->read(s_target->ctx, s_t2h.buf, STAGE_SIZE);
     }
-    stage_flush(s_host, &s_t2h);
+    stage_flush(s_host, &s_t2h, &g_bridge_stats.t2h_fwd);
+}
+
+void bridge_poll(uint32_t now_ms)
+{
+    poll_inner(now_ms);
+    g_bridge_stats.h2t_pending = (uint32_t)s_h2t.len;
+    g_bridge_stats.t2h_pending = (uint32_t)s_t2h.len;
 }

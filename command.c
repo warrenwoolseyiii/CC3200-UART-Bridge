@@ -251,12 +251,23 @@ static bool exec_line(command_t *c)
         put_cfg(c);
         put_port(c, "host", &g_port_stats[STATS_HOST]);
         put_port(c, "target", &g_port_stats[STATS_TARGET]);
+        put(c, "bridge h2t=");
+        put_uint(c, g_bridge_stats.h2t_fwd);
+        put(c, " t2h=");
+        put_uint(c, g_bridge_stats.t2h_fwd);
+        put(c, " h2t_pend=");
+        put_uint(c, g_bridge_stats.h2t_pending);
+        put(c, " t2h_pend=");
+        put_uint(c, g_bridge_stats.t2h_pending);
+        put(c, "\r\n");
         if (c->store != NULL)
             put(c, c->store->exists() ? "saved yes\r\n" : "saved no\r\n");
         break;
     case 'C':
         stats_reset(STATS_HOST);
         stats_reset(STATS_TARGET);
+        g_bridge_stats.h2t_fwd = 0;
+        g_bridge_stats.t2h_fwd = 0;
         put(c, "OK\r\n");
         break;
     case 'W':

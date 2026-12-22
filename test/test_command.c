@@ -232,6 +232,8 @@ int main(void)
     CHECK(out_has(&host, "cfg 115200 8N1"));
     CHECK(out_has(&host, "host rx="));
     CHECK(out_has(&host, "target rx="));
+    CHECK(out_has(&host, "bridge h2t="));
+    CHECK(out_has(&host, " t2h_pend="));
     CHECK(out_has(&host, "overrun="));
     CHECK(out_has(&host, "break="));
     CHECK(!out_has(&host, "saved "));

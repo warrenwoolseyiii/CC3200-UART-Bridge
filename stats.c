@@ -1,6 +1,7 @@
 #include "stats.h"
 
 port_stats_t g_port_stats[STATS_PORT_COUNT];
+bridge_stats_t g_bridge_stats;
 
 void stats_reset(unsigned int idx)
 {
